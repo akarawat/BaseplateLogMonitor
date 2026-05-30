@@ -1,0 +1,25 @@
+﻿
+Microsoft Visual Studio Solution File, Format Version 12.00
+# Visual Studio Version 18
+VisualStudioVersion = 18.6.11822.322 stable
+MinimumVisualStudioVersion = 10.0.40219.1
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "BaseplateLogMonitor", "BaseplateLogMonitor.csproj", "{DE1D63E2-002D-E843-3D61-B3EE33C34F8E}"
+EndProject
+Global
+	GlobalSection(SolutionConfigurationPlatforms) = preSolution
+		Debug|Any CPU = Debug|Any CPU
+		Release|Any CPU = Release|Any CPU
+	EndGlobalSection
+	GlobalSection(ProjectConfigurationPlatforms) = postSolution
+		{DE1D63E2-002D-E843-3D61-B3EE33C34F8E}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{DE1D63E2-002D-E843-3D61-B3EE33C34F8E}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{DE1D63E2-002D-E843-3D61-B3EE33C34F8E}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{DE1D63E2-002D-E843-3D61-B3EE33C34F8E}.Release|Any CPU.Build.0 = Release|Any CPU
+	EndGlobalSection
+	GlobalSection(SolutionProperties) = preSolution
+		HideSolutionNode = FALSE
+	EndGlobalSection
+	GlobalSection(ExtensibilityGlobals) = postSolution
+		SolutionGuid = {68A8A715-0AAC-40FB-BE1F-E300D574FB06}
+	EndGlobalSection
+EndGlobal
