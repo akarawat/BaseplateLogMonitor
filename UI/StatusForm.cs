@@ -6,73 +6,80 @@ namespace BaseplateLogMonitor.UI;
 /// <summary>
 /// Popup window shown when user double-clicks the tray icon.
 /// Displays monitoring status, DB connection, and last-cycle stats.
+/// Form height is computed automatically from content so the Close button
+/// is always fully visible.
 /// </summary>
 public class StatusForm : Form
 {
     private readonly AppConfig _cfg;
 
-    // Labels
     private readonly Label _lblDbStatus;
+    private readonly Label _lblDbError;
     private readonly Label _lblLastCycle;
     private readonly Label _lblCycleStatus;
     private readonly Label _lblInserted;
     private readonly Label _lblSkipped;
     private readonly Label _lblNextCycle;
-    private readonly Label _lblDbError;
     private readonly Button _btnClose;
 
-    private DateTime _startTime;
     private System.Windows.Forms.Timer _uiTimer = null!;
+
+    // Margin below the last control before the form bottom
+    private const int BottomPadding = 24;
 
     public StatusForm(AppConfig cfg, MonitorService monitor)
     {
         _cfg = cfg;
 
-        // ── Form setup ────────────────────────────────────────
-        Text            = "Baseplate Log Monitor — Status";
+        // ── Form setup (size set at end after layout) ─────────
+        Text = "Baseplate Log Monitor — Status";
         FormBorderStyle = FormBorderStyle.FixedSingle;
-        MaximizeBox     = false;
-        StartPosition   = FormStartPosition.CenterScreen;
-        Size            = new Size(480, 380);
-        BackColor       = Color.FromArgb(240, 244, 248);
-        Font            = new Font("Segoe UI", 9.5f);
-        ShowInTaskbar   = false;
+        MaximizeBox = false;
+        StartPosition = FormStartPosition.CenterScreen;
+        BackColor = Color.FromArgb(240, 244, 248);
+        Font = new Font("Segoe UI", 9.5f);
+        ShowInTaskbar = false;
+        AutoScaleMode = AutoScaleMode.Font;
 
-        // ── Controls ──────────────────────────────────────────
+        // ── Build controls top-to-bottom, tracking Y ──────────
         int y = 20;
-        AddSectionLabel("Database Connection", ref y);
 
-        _lblDbStatus   = AddRow("Status:",          "", ref y, Color.Gray);
-        _lblDbError    = AddRow("Last Error:",       "", ref y, Color.Red);
+        AddSectionLabel("Database Connection", ref y);
+        _lblDbStatus = AddRow("Status:", "", ref y, Color.Gray);
+        _lblDbError = AddRow("Last Error:", "", ref y, Color.Red);
 
         y += 10;
         AddSectionLabel("Last Cycle", ref y);
-
-        _lblLastCycle  = AddRow("Ran at:",           "", ref y, Color.Black);
-        _lblCycleStatus= AddRow("Result:",           "", ref y, Color.Black);
-        _lblInserted   = AddRow("Inserted (new):",   "", ref y, Color.DarkGreen);
-        _lblSkipped    = AddRow("Skipped (dup):",    "", ref y, Color.DarkGoldenrod);
-        _lblNextCycle  = AddRow("Next cycle in:",    "", ref y, Color.Black);
+        _lblLastCycle = AddRow("Ran at:", "", ref y, Color.Black);
+        _lblCycleStatus = AddRow("Result:", "", ref y, Color.Black);
+        _lblInserted = AddRow("Inserted (new):", "", ref y, Color.DarkGreen);
+        _lblSkipped = AddRow("Skipped (dup):", "", ref y, Color.DarkGoldenrod);
+        _lblNextCycle = AddRow("Next cycle in:", "", ref y, Color.Black);
 
         y += 10;
         AddSectionLabel("Configuration", ref y);
         AddStaticRow($"Folder:   {cfg.LogFolder}", ref y);
         AddStaticRow($"Interval: {cfg.CheckIntervalMinutes} min  |  Lookback: {cfg.LookbackDays} day(s)", ref y);
 
+        // ── Close button ──────────────────────────────────────
         y += 16;
         _btnClose = new Button
         {
-            Text     = "Close",
-            Location = new Point(180, y),
-            Size     = new Size(120, 30),
-            FlatStyle = FlatStyle.Flat
+            Text = "Close",
+            Location = new Point(170, y),
+            Size = new Size(120, 30),
+            FlatStyle = FlatStyle.Flat,
+            Anchor = AnchorStyles.None
         };
-        _btnClose.Click += (_, _) => Close();
+        _btnClose.Click += (_, _) => Hide();
         Controls.Add(_btnClose);
 
+        // ── Set form size to exactly fit all controls ─────────
+        int totalHeight = y + 30 + BottomPadding; // button bottom + bottom margin
+        ClientSize = new Size(460, totalHeight);
+
         // ── Auto-refresh timer ────────────────────────────────
-        _startTime = DateTime.Now;
-        _uiTimer   = new System.Windows.Forms.Timer { Interval = 1000 };
+        _uiTimer = new System.Windows.Forms.Timer { Interval = 1000 };
         _uiTimer.Tick += (_, _) => RefreshData(monitor);
         _uiTimer.Start();
 
@@ -85,33 +92,30 @@ public class StatusForm : Form
     {
         if (InvokeRequired) { Invoke(() => RefreshData(monitor)); return; }
 
-        // DB status
         if (monitor.DbConnected)
         {
-            _lblDbStatus.Text      = "✔ Connected";
+            _lblDbStatus.Text = "✔ Connected";
             _lblDbStatus.ForeColor = Color.DarkGreen;
-            _lblDbError.Text       = "";
+            _lblDbError.Text = "";
         }
         else
         {
-            _lblDbStatus.Text      = "✘ Offline";
+            _lblDbStatus.Text = "✘ Offline";
             _lblDbStatus.ForeColor = Color.Red;
-            _lblDbError.Text       = Truncate(monitor.DbLastError, 55);
+            _lblDbError.Text = Truncate(monitor.DbLastError, 55);
         }
 
-        // Cycle info
-        _lblLastCycle.Text   = monitor.LastCycleAt.HasValue
+        _lblLastCycle.Text = monitor.LastCycleAt.HasValue
             ? monitor.LastCycleAt.Value.ToString("dd-MMM-yyyy HH:mm:ss")
             : "—";
         _lblCycleStatus.Text = monitor.LastCycleStatus;
-        _lblInserted.Text    = monitor.LastInserted.ToString();
-        _lblSkipped.Text     = monitor.LastSkipped.ToString();
+        _lblInserted.Text = monitor.LastInserted.ToString();
+        _lblSkipped.Text = monitor.LastSkipped.ToString();
 
-        // Next cycle countdown
         if (monitor.LastCycleAt.HasValue)
         {
-            var nextAt  = monitor.LastCycleAt.Value.AddMinutes(_cfg.CheckIntervalMinutes);
-            var remaining = nextAt - DateTime.Now;
+            var remaining = monitor.LastCycleAt.Value
+                .AddMinutes(_cfg.CheckIntervalMinutes) - DateTime.Now;
             _lblNextCycle.Text = remaining.TotalSeconds > 0
                 ? $"{(int)remaining.TotalMinutes:D2}:{remaining.Seconds:D2}"
                 : "Soon...";
@@ -122,35 +126,33 @@ public class StatusForm : Form
 
     private void AddSectionLabel(string text, ref int y)
     {
-        var lbl = new Label
+        Controls.Add(new Label
         {
-            Text      = text,
-            Location  = new Point(16, y),
-            Size      = new Size(440, 20),
-            Font      = new Font("Segoe UI", 9.5f, FontStyle.Bold),
+            Text = text,
+            Location = new Point(16, y),
+            Size = new Size(430, 20),
+            Font = new Font("Segoe UI", 9.5f, FontStyle.Bold),
             ForeColor = Color.FromArgb(30, 90, 160)
-        };
-        Controls.Add(lbl);
-        y += 22;
+        });
+        y += 24;
     }
 
     private Label AddRow(string caption, string value, ref int y, Color valueColor)
     {
-        var lblCap = new Label
+        Controls.Add(new Label
         {
-            Text      = caption,
-            Location  = new Point(24, y),
-            Size      = new Size(140, 20),
+            Text = caption,
+            Location = new Point(24, y),
+            Size = new Size(140, 20),
             ForeColor = Color.FromArgb(80, 80, 80)
-        };
+        });
         var lblVal = new Label
         {
-            Text      = value,
-            Location  = new Point(168, y),
-            Size      = new Size(290, 20),
+            Text = value,
+            Location = new Point(168, y),
+            Size = new Size(280, 20),
             ForeColor = valueColor
         };
-        Controls.Add(lblCap);
         Controls.Add(lblVal);
         y += 22;
         return lblVal;
@@ -158,15 +160,14 @@ public class StatusForm : Form
 
     private void AddStaticRow(string text, ref int y)
     {
-        var lbl = new Label
+        Controls.Add(new Label
         {
-            Text      = text,
-            Location  = new Point(24, y),
-            Size      = new Size(430, 20),
+            Text = text,
+            Location = new Point(24, y),
+            Size = new Size(420, 20),
             ForeColor = Color.FromArgb(60, 60, 60)
-        };
-        Controls.Add(lbl);
-        y += 20;
+        });
+        y += 22;
     }
 
     private static string Truncate(string s, int max)
@@ -174,7 +175,6 @@ public class StatusForm : Form
 
     protected override void OnFormClosing(FormClosingEventArgs e)
     {
-        // Hide instead of close so it can be re-opened
         if (e.CloseReason == CloseReason.UserClosing)
         {
             e.Cancel = true;

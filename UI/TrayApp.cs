@@ -7,40 +7,53 @@ namespace BaseplateLogMonitor.UI;
 /// System Tray application.
 /// - Runs hidden, shows icon in notification area
 /// - Right-click menu: Open Status, Open Log Folder, Exit
-/// - Status popup shows last cycle info + DB connection state
+/// - Uses a hidden Form as the ISynchronizeInvoke target for thread-safe UI updates
 /// </summary>
 public class TrayApp : ApplicationContext
 {
-    private readonly NotifyIcon     _trayIcon;
-    private readonly AppConfig      _cfg;
-    private readonly AppLogger      _log;
+    private readonly NotifyIcon _trayIcon;
+    private readonly AppConfig _cfg;
+    private readonly AppLogger _log;
     private readonly MonitorService _monitor;
+
+    // Hidden form used purely as ISynchronizeInvoke for BeginInvoke
+    private readonly Form _invokeHost;
 
     private StatusForm? _statusForm;
 
     public TrayApp(AppConfig cfg, AppLogger log, MonitorService monitor)
     {
-        _cfg     = cfg;
-        _log     = log;
+        _cfg = cfg;
+        _log = log;
         _monitor = monitor;
+
+        // Hidden host form for cross-thread invoke
+        _invokeHost = new Form
+        {
+            WindowState = FormWindowState.Minimized,
+            ShowInTaskbar = false,
+            Opacity = 0
+        };
+        _invokeHost.Show();
+        _invokeHost.Hide();
 
         // ── Tray icon ─────────────────────────────────────────
         _trayIcon = new NotifyIcon
         {
-            Text    = "Baseplate Log Monitor",
+            Text = "Baseplate Log Monitor",
             Visible = true,
-            Icon    = LoadIcon(),
+            Icon = LoadIcon()
         };
 
         // Context menu
         var menu = new ContextMenuStrip();
-        menu.Items.Add("📊 Open Status",      null, OnOpenStatus);
-        menu.Items.Add("📁 Open Log Folder",  null, OnOpenLogFolder);
+        menu.Items.Add("📊 Open Status", null, OnOpenStatus);
+        menu.Items.Add("📁 Open Log Folder", null, OnOpenLogFolder);
         menu.Items.Add(new ToolStripSeparator());
-        menu.Items.Add("❌ Exit",              null, OnExit);
+        menu.Items.Add("❌ Exit", null, OnExit);
 
         _trayIcon.ContextMenuStrip = menu;
-        _trayIcon.DoubleClick     += OnOpenStatus;
+        _trayIcon.DoubleClick += OnOpenStatus;
 
         // ── Subscribe to monitor events ───────────────────────
         _monitor.CycleCompleted += OnCycleCompleted;
@@ -54,20 +67,15 @@ public class TrayApp : ApplicationContext
 
     private void OnCycleCompleted()
     {
-        // Update tooltip on tray icon (must be on UI thread)
-        _trayIcon.BeginInvoke(() =>
+        // Marshal back to UI thread via the hidden host form
+        if (_invokeHost.IsHandleCreated)
         {
-            string db    = _monitor.DbConnected ? "✔ DB OK" : "✘ DB Offline";
-            string tip   = $"Baseplate Monitor | {db}\n" +
-                           $"Last: {_monitor.LastCycleAt:HH:mm:ss}\n" +
-                           $"Status: {_monitor.LastCycleStatus}";
-
-            // NotifyIcon.Text max = 63 chars, use BalloonTip for longer
-            _trayIcon.Text = "Baseplate Log Monitor";
-
-            // Update open status form if visible
-            _statusForm?.RefreshData(_monitor);
-        });
+            _invokeHost.BeginInvoke(() =>
+            {
+                _trayIcon.Text = "Baseplate Log Monitor";
+                _statusForm?.RefreshData(_monitor);
+            });
+        }
     }
 
     private void OnOpenStatus(object? sender, EventArgs e)
@@ -105,6 +113,7 @@ public class TrayApp : ApplicationContext
         _monitor.Stop();
         _trayIcon.Visible = false;
         _trayIcon.Dispose();
+        _invokeHost.Dispose();
         Application.Exit();
     }
 
@@ -112,7 +121,6 @@ public class TrayApp : ApplicationContext
 
     private static Icon LoadIcon()
     {
-        // Try to load embedded icon; fall back to system icon
         try
         {
             string iconPath = Path.Combine(
