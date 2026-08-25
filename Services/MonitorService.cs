@@ -1,17 +1,19 @@
 using BaseplateLogMonitor.Models;
+using System.Globalization;
 
 namespace BaseplateLogMonitor.Services;
 
 /// <summary>
 /// Core monitoring loop.
+/// Scans ALL csv files in the folder, ordered by date parsed from filename.
+/// SP handles duplicate detection — safe to re-scan on every cycle.
 ///
-/// File discovery strategy:
-///   - Scan ALL csv files in the folder (no date cutoff)
-///   - SP handles duplicate detection — already-inserted rows are skipped
-///   - This means if network was down for days, all pending files are
-///     caught up automatically on reconnection
-///   - LookbackDays in config.ini is no longer used for filtering,
-///     but kept for future reference
+/// Filename date formats supported (in priority order):
+///   dd-MMM-yy   → 01-Apr-24   (most common — machine default)
+///   dd-MMM-yyyy → 01-Apr-2024
+///   dd-MM-yyyy  → 21-02-2024
+///   M-dd-yyyy   → 2-22-2024   (US format, rare)
+///   M-d-yyyy    → 1-5-2026
 /// </summary>
 public class MonitorService
 {
@@ -24,7 +26,6 @@ public class MonitorService
     private bool _isRunning;
     private readonly object _cycleLock = new();
 
-    // ── Stats for UI ──────────────────────────────────────────
     public DateTime? LastCycleAt { get; private set; }
     public int LastInserted { get; private set; }
     public int LastSkipped { get; private set; }
@@ -33,6 +34,20 @@ public class MonitorService
     public string DbLastError => _db.LastError;
 
     public event Action? CycleCompleted;
+
+    // Filename date formats tried in priority order.
+    // IMPORTANT: month-name formats (MMM) MUST come before numeric (MM)
+    // so "01-Apr-24" is not misinterpreted as dd-MM-yy.
+    private static readonly string[] FilenameDateFormats =
+    {
+        "dd-MMM-yy",    // 01-Apr-24   ← most files
+        "dd-MMM-yyyy",  // 01-Apr-2024
+        "dd-MM-yyyy",   // 21-02-2024
+        "dd-MM-yy",     // 21-02-24
+        "M-dd-yyyy",    // 2-22-2024
+        "M-d-yyyy",     // 1-5-2026
+        "d-M-yyyy",     // 5-1-2026
+    };
 
     public MonitorService(AppConfig cfg, AppLogger log,
                           CsvParser parser, DatabaseService db)
@@ -43,12 +58,10 @@ public class MonitorService
         _db = db;
     }
 
-    // ── Start / Stop ──────────────────────────────────────────
-
     public void Start()
     {
-        _log.Info($"MonitorService starting. Interval={_cfg.CheckIntervalMinutes}m, " +
-                  $"Folder=[{_cfg.LogFolder}]");
+        _log.Info($"MonitorService starting. Prefix=[{_cfg.Prefix}], " +
+                  $"Interval={_cfg.CheckIntervalMinutes}m, Folder=[{_cfg.LogFolder}]");
 
         var interval = TimeSpan.FromMinutes(_cfg.CheckIntervalMinutes);
         _timer = new System.Threading.Timer(_ => RunCycle(), null,
@@ -61,8 +74,6 @@ public class MonitorService
         _timer = null;
         _log.Info("MonitorService stopped.");
     }
-
-    // ── Cycle ─────────────────────────────────────────────────
 
     private void RunCycle()
     {
@@ -102,15 +113,15 @@ public class MonitorService
         int totalInserted = 0, totalSkipped = 0;
         foreach (var file in files)
         {
-            var entries = _parser.ParseFile(file);
-            _log.Info($"  [{Path.GetFileName(file)}] → {entries.Count} records parsed.");
-
+            var entries = _parser.ParseFile(file, _cfg.Prefix);
             if (entries.Count > 0)
             {
                 var (ins, skip) = _db.InsertEntries(entries);
                 totalInserted += ins;
                 totalSkipped += skip;
-                _log.Info($"  → Inserted={ins}, Skipped(dup)={skip}");
+                if (ins > 0)
+                    _log.Info($"  [{_cfg.Prefix}-{Path.GetFileName(file)}] " +
+                              $"Inserted={ins}, Skipped={skip}");
             }
         }
 
@@ -121,52 +132,54 @@ public class MonitorService
         NotifyUI();
     }
 
-    // ── File discovery — scan ALL files, oldest first ─────────
+    // ── File discovery — ALL files, sorted oldest → newest ────
 
     private List<string> DiscoverFiles()
     {
-        var result = new List<string>();
-
         if (!Directory.Exists(_cfg.LogFolder))
         {
             _log.Warn($"Log folder not found: [{_cfg.LogFolder}]");
-            return result;
+            return new List<string>();
         }
 
         try
         {
-            // Sort by date parsed from filename so older files are processed first
-            // SP deduplicates — no risk of double-insert
-            result = Directory
+            var files = Directory
                 .GetFiles(_cfg.LogFolder, _cfg.FilePattern, SearchOption.TopDirectoryOnly)
-                .OrderBy(GetFileDate)
+                .Select(f => (Path: f, Date: GetFileDate(f)))
+                .OrderBy(x => x.Date)
+                .Select(x => x.Path)
                 .ToList();
 
-            _log.Info($"DiscoverFiles: {result.Count} file(s) in [{_cfg.LogFolder}].");
+            _log.Info($"DiscoverFiles: {files.Count} file(s) in [{_cfg.LogFolder}].");
+            return files;
         }
         catch (Exception ex)
         {
             _log.Error("DiscoverFiles failed", ex);
+            return new List<string>();
         }
-
-        return result;
     }
 
-    // ── Parse date from filename for sort order ───────────────
-    // e.g. "1-17-2025 Foot adjustingB7xx.csv" → 2025-01-17
-    // Falls back to LastWriteTime if no date found in name.
+    // ── Parse date from filename ──────────────────────────────
 
-    private static readonly string[] FilenameDateFormats =
-        { "M-d-yyyy", "d-MM-yyyy", "dd-MM-yyyy", "M-d-yy" };
-
-    private static DateTime GetFileDate(string filePath)
+    private DateTime GetFileDate(string filePath)
     {
-        string token = Path.GetFileNameWithoutExtension(filePath).Split(' ', '_')[0];
+        // Take first token before space (e.g. "01-Apr-24" from "01-Apr-24 Foot adjustingB4-B5xx.csv")
+        string token = Path.GetFileNameWithoutExtension(filePath)
+                           .Split(' ')[0];
+
         foreach (var fmt in FilenameDateFormats)
+        {
             if (DateTime.TryParseExact(token, fmt,
-                System.Globalization.CultureInfo.InvariantCulture,
-                System.Globalization.DateTimeStyles.None, out var dt))
+                CultureInfo.InvariantCulture,
+                DateTimeStyles.None, out var dt))
                 return dt;
+        }
+
+        // Cannot parse date from name → use LastWriteTime as fallback
+        _log.Warn($"GetFileDate: unrecognised date format in [{Path.GetFileName(filePath)}] " +
+                  $"(token=[{token}]) — using LastWriteTime.");
         return File.GetLastWriteTime(filePath);
     }
 

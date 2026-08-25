@@ -59,7 +59,7 @@ public class StatusForm : Form
         y += 10;
         AddSectionLabel("Configuration", ref y);
         AddStaticRow($"Folder:   {cfg.LogFolder}", ref y);
-        AddStaticRow($"Interval: {cfg.CheckIntervalMinutes} min  |  Lookback: {cfg.LookbackDays} day(s)", ref y);
+        AddStaticRow($"Interval: {cfg.CheckIntervalMinutes} min  |  Pattern: {cfg.FilePattern}", ref y);
 
         // ── Close button ──────────────────────────────────────
         y += 16;

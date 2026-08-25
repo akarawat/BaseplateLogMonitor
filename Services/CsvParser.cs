@@ -4,29 +4,21 @@ using System.Globalization;
 namespace BaseplateLogMonitor.Services;
 
 /// <summary>
-/// Parses machine-generated CSV log files (UTF-8, comma-delimited).
+/// Parses machine-generated CSV log files (UTF-8).
 ///
-/// Real-world file quirks handled:
-///   1. Header columns have leading \t characters → stripped automatically
-///   2. Date format : M/d/yyyy  (e.g. 1/5/2026, 1/17/2025)
-///   3. Time format : h:mm:ss tt  (e.g. 8:11:14 AM, 10:24:17 AM)
-///   4. DiffMP1to4  : can be negative (e.g. -64, -18)
-///   5. SPLIT ROWS  : a single logical record may be spread across 2–5 raw
-///                    lines when the machine writes a line break inside a field.
-///                    Two patterns observed:
+/// Two file formats observed (auto-detected by delimiter):
 ///
-///      Pattern A — tail split (continuation has no date):
-///        "1/16/2025","8:30:52 AM","27201","26776","695","790 61782657"  ← 6 cols
-///        "","8","1827","1836"                                            ← 4 cols, col[0]=""
+/// FORMAT A — old (2024): COMMA-delimited, quoted headers
+///   Header: Date,"	Time","	Cal. MP1", ...
+///   Date  : M/d/yyyy  → 2/22/2024
+///   Time  : h:mm:ss tt → 8:11:14 AM  (12-hour)
 ///
-///      Pattern B — repeated SeriesNo lines (corrupted):
-///        "1/15/2025","11:01:12 AM","27201","26776","dul","790 61782639" ← 6 cols
-///        "790 61782639"                                                  ← 1 col
-///        "790 61782639"                                                  ← 1 col
-///        "790 61782639"                                                  ← 1 col
-///        "790 61782639","-45","1826","1782"                              ← 4 cols
+/// FORMAT B — new (2026): TAB-delimited, unquoted headers
+///   Header: Date	 Time	 Cal. MP1 ...
+///   Date  : dd-MMM-yy → 01-Aug-26
+///   Time  : H:mm:ss   → 7:54:19   (24-hour, no AM/PM)
 ///
-///   Rows that cannot be reconstructed into 9 valid columns are logged and skipped.
+/// DiffMP1to4 can be negative in both formats.
 /// </summary>
 public class CsvParser
 {
@@ -37,67 +29,83 @@ public class CsvParser
 
     // ── Public API ────────────────────────────────────────────
 
-    public List<WeightLogEntry> ParseFile(string filePath)
+    public List<WeightLogEntry> ParseFile(string filePath, string prefix = "")
     {
         var results = new List<WeightLogEntry>();
+
+        string fileName = Path.GetFileName(filePath);
+        string sourceFile = string.IsNullOrWhiteSpace(prefix)
+            ? fileName
+            : $"{prefix}-{fileName}";
+
         try
         {
             using var fs = new FileStream(filePath, FileMode.Open,
                                               FileAccess.Read, FileShare.ReadWrite);
             using var reader = new StreamReader(fs, System.Text.Encoding.UTF8);
 
-            // Skip header
-            string? header = reader.ReadLine();
-            if (header is null) return results;
+            string? headerLine = reader.ReadLine();
+            if (headerLine is null) return results;
 
-            // Read all remaining lines into a list for multi-line merging
+            // Auto-detect delimiter from header
+            char delimiter = DetectDelimiter(headerLine);
+
             var rawLines = new List<string>();
             string? line;
             while ((line = reader.ReadLine()) is not null)
                 rawLines.Add(line);
 
-            var records = MergeRecords(rawLines, filePath);
+            if (rawLines.Count == 0) return results;
+
+            var records = MergeRecords(rawLines, filePath, delimiter);
 
             foreach (var (cols, lineHint) in records)
             {
-                var entry = ParseRecord(cols, lineHint, filePath);
+                var entry = ParseRecord(cols, lineHint, filePath, sourceFile);
                 if (entry is not null) results.Add(entry);
             }
 
-            _log.Info($"CsvParser: [{Path.GetFileName(filePath)}] → " +
-                      $"{results.Count}/{records.Count} records parsed.");
+            _log.Info($"CsvParser: [{sourceFile}] delim=[{(delimiter == '\t' ? "TAB" : "COMMA")}] " +
+                      $"→ {results.Count}/{records.Count} records parsed.");
         }
         catch (Exception ex)
         {
-            _log.Error($"CsvParser: failed to read [{filePath}]", ex);
+            _log.Error($"CsvParser: failed to read [{sourceFile}]", ex);
         }
+
         return results;
     }
 
-    // ── Multi-line merge ──────────────────────────────────────
+    // ── Delimiter detection ───────────────────────────────────
 
     /// <summary>
-    /// Accumulates raw CSV lines into logical records (each with 9 columns).
-    /// Returns list of (columns[], lineNumber) tuples.
+    /// Count tabs vs commas in header to determine delimiter.
+    /// Tab-delimited files will have far more tabs than commas.
     /// </summary>
+    private static char DetectDelimiter(string header)
+    {
+        int tabs = header.Count(c => c == '\t');
+        int commas = header.Count(c => c == ',');
+        return tabs >= commas ? '\t' : ',';
+    }
+
+    // ── Multi-line record merge ───────────────────────────────
+
     private List<(List<string> Cols, int LineNo)> MergeRecords(
-        List<string> rawLines, string filePath)
+        List<string> rawLines, string filePath, char delimiter)
     {
         var results = new List<(List<string>, int)>();
-
-        List<string>? buf = null;   // current record being built
+        List<string>? buf = null;
         int bufLineNo = 0;
 
         void Flush()
         {
             if (buf is null) return;
-            // Validate: must have 9 columns filled
             if (buf.Count >= Cols)
                 results.Add((buf.Take(Cols).ToList(), bufLineNo));
             else
-                _log.Warn($"CsvParser: line ~{bufLineNo} in " +
-                          $"[{Path.GetFileName(filePath)}] — incomplete record " +
-                          $"({buf.Count} cols), skipped.");
+                _log.Warn($"CsvParser: line ~{bufLineNo} in [{Path.GetFileName(filePath)}]" +
+                          $" — incomplete ({buf.Count} cols), skipped.");
             buf = null;
         }
 
@@ -106,61 +114,46 @@ public class CsvParser
             string raw = rawLines[i];
             if (string.IsNullOrWhiteSpace(raw)) continue;
 
-            var cols = SplitCsv(raw);
+            var cols = SplitLine(raw, delimiter);
             if (cols.Count == 0) continue;
 
             bool hasDate = IsDateValue(cols[0]);
 
             if (hasDate)
             {
-                Flush();           // commit previous record
+                Flush();
                 buf = cols;
-                bufLineNo = i + 2; // +1 for header, +1 for 1-based
+                bufLineNo = i + 2;
             }
             else
             {
-                if (buf is null) continue; // orphan continuation line
-
-                // Fill empty slots in buf starting from position 6
+                if (buf is null) continue;
+                // Fill empty slots starting at position 6
                 foreach (var v in cols)
                 {
                     if (string.IsNullOrWhiteSpace(v)) continue;
-                    // Find first empty slot in buf at index >= 6
-                    bool placed = false;
                     for (int s = 6; s < Cols; s++)
                     {
-                        if (s >= buf.Count)
-                        {
-                            buf.Add(v);
-                            placed = true;
-                            break;
-                        }
-                        if (string.IsNullOrWhiteSpace(buf[s]))
-                        {
-                            buf[s] = v;
-                            placed = true;
-                            break;
-                        }
+                        if (s >= buf.Count) { buf.Add(v); break; }
+                        if (string.IsNullOrWhiteSpace(buf[s])) { buf[s] = v; break; }
                     }
-                    // If all slots 6-8 already filled → record is complete; ignore extra
                 }
             }
 
-            // If buffer is now complete, flush immediately
+            // Flush if complete
             if (buf is not null && buf.Count >= Cols &&
                 buf.Take(Cols).All(c => !string.IsNullOrWhiteSpace(c)))
-            {
                 Flush();
-            }
         }
 
-        Flush(); // last record
+        Flush();
         return results;
     }
 
-    // ── Record → WeightLogEntry ───────────────────────────────
+    // ── Record parsing ────────────────────────────────────────
 
-    private WeightLogEntry? ParseRecord(List<string> cols, int lineNo, string filePath)
+    private WeightLogEntry? ParseRecord(List<string> cols, int lineNo,
+                                        string filePath, string sourceFile)
     {
         try
         {
@@ -175,7 +168,7 @@ public class CsvParser
                 DiffMP1to4 = decimal.Parse(cols[6], CultureInfo.InvariantCulture),
                 MP1 = decimal.Parse(cols[7], CultureInfo.InvariantCulture),
                 MP4 = decimal.Parse(cols[8], CultureInfo.InvariantCulture),
-                SourceFile = Path.GetFileName(filePath)
+                SourceFile = sourceFile
             };
         }
         catch (Exception ex)
@@ -186,63 +179,98 @@ public class CsvParser
         }
     }
 
-    // ── CSV split (handles comma inside quotes) ───────────────
+    // ── Line splitting ────────────────────────────────────────
 
-    private static List<string> SplitCsv(string line)
+    private static List<string> SplitLine(string line, char delimiter)
     {
         var result = new List<string>();
-        bool inQuote = false;
-        var current = new System.Text.StringBuilder();
 
-        foreach (char c in line)
+        if (delimiter == '\t')
         {
-            if (c == '"') { inQuote = !inQuote; }
-            else if (c == ',' && !inQuote)
-            {
-                result.Add(current.ToString().Trim().TrimStart('\t'));
-                current.Clear();
-            }
-            else { current.Append(c); }
+            // Tab: simple split, trim whitespace from each cell
+            foreach (var part in line.Split('\t'))
+                result.Add(part.Trim());
         }
-        result.Add(current.ToString().Trim().TrimStart('\t'));
+        else
+        {
+            // Comma: handle quoted fields
+            bool inQuote = false;
+            var current = new System.Text.StringBuilder();
+            foreach (char c in line)
+            {
+                if (c == '"') { inQuote = !inQuote; }
+                else if (c == ',' && !inQuote)
+                {
+                    result.Add(current.ToString().Trim().TrimStart('\t'));
+                    current.Clear();
+                }
+                else { current.Append(c); }
+            }
+            result.Add(current.ToString().Trim().TrimStart('\t'));
+        }
+
         return result;
     }
 
-    // ── Helpers ───────────────────────────────────────────────
+    // ── Date/Time parsing ─────────────────────────────────────
 
     private static bool IsDateValue(string s)
     {
-        // Matches M/d/yyyy or similar date patterns
         s = s.Trim();
-        return s.Length >= 6 && s.Contains('/') &&
-               char.IsDigit(s[0]);
+        if (string.IsNullOrEmpty(s) || !char.IsDigit(s[0])) return false;
+        // Has '/' (comma format) or '-' (tab format with month abbreviation)
+        return s.Contains('/') || (s.Contains('-') && s.Length >= 9);
     }
 
-    // Date: M/d/yyyy (e.g. 1/5/2026) with fallbacks
+    // Date formats (in priority order):
+    //   dd-MMM-yy  → 01-Aug-26   (new TAB format)
+    //   dd-MMM-yyyy→ 01-Aug-2026
+    //   M/d/yyyy   → 2/22/2024   (old COMMA format)
+    //   dd/MM/yyyy → 21/02/2024
+    //   dd-MM-yyyy → 21-02-2024
     private static readonly string[] DateFormats =
-        { "M/d/yyyy", "d-MM-yyyy", "dd-MM-yyyy", "M-d-yyyy", "yyyy-MM-dd" };
+    {
+        "dd-MMM-yy",
+        "dd-MMM-yyyy",
+        "M/d/yyyy",
+        "dd/MM/yyyy",
+        "d/MM/yyyy",
+        "dd-MM-yyyy",
+        "d-MM-yyyy",
+        "M-d-yyyy",
+        "yyyy-MM-dd"
+    };
 
     private static DateOnly ParseDate(string raw)
     {
         raw = raw.Trim();
         foreach (var fmt in DateFormats)
-            if (DateOnly.TryParseExact(raw, fmt, CultureInfo.InvariantCulture,
-                                       DateTimeStyles.None, out var d))
+            if (DateOnly.TryParseExact(raw, fmt,
+                CultureInfo.InvariantCulture, DateTimeStyles.None, out var d))
                 return d;
         return DateOnly.FromDateTime(
             DateTime.Parse(raw, CultureInfo.InvariantCulture));
     }
 
-    // Time: h:mm:ss tt (e.g. 8:11:14 AM) with fallbacks
+    // Time formats:
+    //   H:mm:ss    → 7:54:19   (24-hour, new TAB format)
+    //   HH:mm:ss   → 07:54:19
+    //   h:mm:ss tt → 8:11:14 AM (12-hour, old COMMA format)
+    //   hh:mm:ss tt→ 08:11:14 AM
     private static readonly string[] TimeFormats =
-        { "h:mm:ss tt", "hh:mm:ss tt", "H:mm:ss", "HH:mm:ss" };
+    {
+        "H:mm:ss",
+        "HH:mm:ss",
+        "h:mm:ss tt",
+        "hh:mm:ss tt"
+    };
 
     private static TimeOnly ParseTime(string raw)
     {
         raw = raw.Trim();
         foreach (var fmt in TimeFormats)
-            if (TimeOnly.TryParseExact(raw, fmt, CultureInfo.InvariantCulture,
-                                       DateTimeStyles.None, out var t))
+            if (TimeOnly.TryParseExact(raw, fmt,
+                CultureInfo.InvariantCulture, DateTimeStyles.None, out var t))
                 return t;
         return TimeOnly.FromDateTime(
             DateTime.Parse(raw, CultureInfo.InvariantCulture));
